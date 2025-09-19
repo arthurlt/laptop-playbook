@@ -1,24 +1,15 @@
-- name: Add GPG Keys
-  hosts: localhost
-  connection: local
-  gather_facts: false
+---
+- name: Configure Packages
+  hosts: all
+  tags: packages
   become: true
-  tasks:
+
+  pre_tasks:
     - name: Trust Sublime Text key
       ansible.builtin.rpm_key:
         state: present
         key: "https://download.sublimetext.com/sublimehq-rpm-pub.gpg"
-    - name: Trust 1Password key
-      ansible.builtin.rpm_key:
-        state: present
-        key: "https://downloads.1password.com/linux/keys/1password.asc"
 
-
-- name: Add Repos
-  hosts: localhost
-  connection: local
-  become: true
-  tasks:
     - name: Add Sublime Text Repo
       ansible.builtin.yum_repository:
         name: sublime-text
@@ -26,6 +17,12 @@
         gpgkey: "https://download.sublimetext.com/sublimehq-rpm-pub.gpg"
         gpgcheck: true
         baseurl: "https://download.sublimetext.com/rpm/stable/{{ ansible_architecture }}"
+
+    - name: Trust 1Password key
+      ansible.builtin.rpm_key:
+        state: present
+        key: "https://downloads.1password.com/linux/keys/1password.asc"
+
     - name: Add 1Password Repo
       ansible.builtin.yum_repository:
         name: 1password
@@ -34,11 +31,6 @@
         gpgcheck: true
         baseurl: "https://downloads.1password.com/linux/rpm/stable/{{ ansible_architecture }}"
 
-- name: Add/Remove Packages
-  hosts: localhost
-  connection: local
-  gather_facts: false
-  become: true
   tasks:
     - name: Remove packages
       ansible.builtin.dnf:
@@ -46,6 +38,7 @@
           - gnome-tour
           - nano-default-editor
         state: absent
+
     - name: Install packages
       ansible.builtin.dnf:
         name:
@@ -54,6 +47,9 @@
           - cascadia-fonts-all
           - chezmoi
           - fish
+          - gnome-shell-extension-appindicator
+          - gnome-shell-extension-caffeine
+          - gnome-shell-extension-pop-shell
           - golang
           - helm
           - k9s
@@ -66,43 +62,9 @@
           - vim
           - vim-default-editor
         state: present
-    # Get this value from GitHub API
-    - name: Install ente
-      ansible.builtin.dnf:
-        name: "https://github.com/ente-io/photos-desktop/releases/download/v1.7.14/ente-1.7.14-x86_64.rpm"
-        state: present
-    # Manually install talosctl
-    # https://www.talos.dev/install
-    # Manually install ente cli
-    # https://github.com/ente-io/ente/blob/main/cli/README.md
 
-
-- name: Configure User
-  hosts: localhost
-  connection: local
-  become: false
-  tasks:
-    - name: Change user shell to fish
-      become: true
-      ansible.builtin.user:
-        name: "{{ ansible_user_id }}"
-        shell: /usr/bin/fish
-    - name: Use 1Password for SSH
-      community.general.ssh_config:
-        user: "{{ ansible_user_id }}"
-        host: "*"
-        other_options:
-          IdentityAgent: "{{ ansible_facts['ansible_env']['HOME'] }}/.1password/agent.sock"
-        state: present
-
-- name: Add Flatpak
-  hosts: localhost
-  connection: local
-  become: false
-  tasks:
     - name: Install Flatpaks
       community.general.flatpak:
-        method: user
         name:
           - com.discordapp.Discord
           - com.makemkv.MakeMKV
@@ -115,3 +77,215 @@
           - org.signal.Signal
           - org.telegram.desktop
         state: present
+
+    # Manually install talosctl
+    # https://www.talos.dev/install
+    # Manually install ente cli
+    # https://github.com/ente-io/ente/blob/main/cli/README.md
+    - name: Determine latest ente photos
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/ente-io/photos-desktop/releases/latest"
+      register: ente
+      check_mode: false
+
+    - name: Install ente photos
+      ansible.builtin.dnf:
+        name: "https://github.com/ente-io/photos-desktop/releases/download/{{ ente.json.tag_name }}/ente-{{ ente.json.name }}-{{ ansible_architecture }}.rpm"
+        state: present
+        disable_gpg_check: true
+
+- name: Configure User Preferences
+  hosts: all
+  become: false
+  tags: preferences
+
+  vars:
+    dev_dir: "{{ ansible_user_dir }}/devel"
+    pinned_apps:
+      - org.mozilla.firefox.desktop
+      - org.gnome.Ptyxis.desktop
+      - sublime_text.desktop
+      - sublime_merge.desktop
+      - org.gnome.Nautilus.desktop
+      - md.obsidian.Obsidian.desktop
+      - com.plexamp.Plexamp.desktop
+    enabled_extensions:
+      - appindicatorsupport@rgcjonas.gmail.com
+      - caffeine@patapon.info
+
+  pre_tasks:
+    - name: Install required libraries
+      become: true
+      ansible.builtin.dnf:
+        name:
+          - python3-psutil
+        state: present
+
+  tasks:
+    - name: Configure fish as user shell
+      become: true
+      ansible.builtin.user:
+        name: "{{ ansible_user_id }}"
+        shell: /usr/bin/fish
+
+    - name: Configure SSH directory
+      ansible.builtin.file:
+        path: "{{ ansible_user_dir }}/.ssh"
+        mode: "0700"
+        state: directory
+
+    - name: Configure SSH to use 1Password
+      ansible.builtin.blockinfile:
+        path: "{{ ansible_user_dir }}/.ssh/config"
+        create: true
+        mode: "0600"
+        block: |
+          Host *
+            IdentityAgent ~/.1password/agent.sock
+        state: present
+
+    - name: Configure systemd directory
+      ansible.builtin.file:
+        path: "{{ ansible_user_dir }}/.config/systemd/user"
+        mode: "0755"
+        state: directory
+
+    - name: Configure 1Password service
+      ansible.builtin.copy:
+        content: |
+          [Unit]
+          Description=1Password
+          Requires=graphical-session.target
+          After=graphical-session.target
+
+          [Service]
+          ExecStart=/usr/bin/1password --silent
+          Restart=on-failure
+          Type=exec
+          TimeoutSec=60
+
+          [Install]
+          WantedBy=graphical-session.target
+        dest: "{{ ansible_user_dir }}/.config/systemd/user/1password.service"
+        mode: "0644"
+
+    - name: Enable 1Password service
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+        enabled: true
+        state: started
+        scope: user
+        name: 1password.service
+
+    - name: Configure 1Password shortcut
+      block:
+        - name: Configure custom keybinding
+          community.general.dconf:
+            key: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+            value: "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']"
+            state: present
+
+        - name: Configure custom keybinding binding
+          community.general.dconf:
+            key: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/binding"
+            value: "'<Shift><Control>space'"
+            state: present
+
+        - name: Configure custom keybinding command
+          community.general.dconf:
+            key: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/command"
+            value: "'/usr/bin/1password --quick-access'"
+            state: present
+
+        - name: Configure custom keybinding name
+          community.general.dconf:
+            key: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/name"
+            value: "'1Password Quick Access'"
+            state: present
+
+    - name: Configure screenshot keybinding
+      community.general.dconf:
+        key: "/org/gnome/shell/keybindings/show-screenshot-ui"
+        value: "['<Shift><Super>s']"
+        state: present
+
+    - name: Configure maximize keybinding
+      community.general.dconf:
+        key: "/org/gnome/desktop/wm/keybindings/maximize"
+        value: "['<Super>Up']"
+        state: present
+
+    - name: Configure unmaximize keybinding
+      community.general.dconf:
+        key: "/org/gnome/desktop/wm/keybindings/unmaximize"
+        value: "['<Super>Down']"
+        state: present
+
+    - name: Configure left tile keybinding
+      community.general.dconf:
+        key: "/org/gnome/mutter/keybindings/toggle-tiled-left"
+        value: "['<Super>Left']"
+        state: present
+
+    - name: Configure right tile keybinding
+      community.general.dconf:
+        key: "/org/gnome/mutter/keybindings/toggle-tiled-right"
+        value: "['<Super>Right']"
+        state: present
+
+    - name: Configure development directory
+      ansible.builtin.file:
+        path: "{{ dev_dir }}"
+        mode: "0755"
+        state: directory
+
+    - name: Configure development directory bookmark
+      ansible.builtin.lineinfile:
+        path: "{{ ansible_user_dir }}/.config/gtk-3.0/bookmarks"
+        insertbefore: BOF
+        line: "file://{{ dev_dir }}"
+        state: present
+
+    - name: Configure pinned apps
+      community.general.dconf:
+        key: "/org/gnome/shell/favorite-apps"
+        value: "[ {{ pinned_apps | map('tojson') | join(', ') }} ]"
+        state: present
+
+    - name: Configure enabled extensions
+      community.general.dconf:
+        key: "/org/gnome/shell/enabled-extensions"
+        value: "[ {{ enabled_extensions | map('tojson') | join(', ') }} ]"
+        state: present
+
+    - name: Configure GNOME weather
+      community.general.dconf:
+        key: "/org/gnome/shell/weather/automatic-location"
+        value: "true"
+        state: present
+
+    - name: Configure mouse curve
+      community.general.dconf:
+        key: "/org/gnome/desktop/peripherals/mouse/accel-profile"
+        value: "'flat'"
+        state: present
+
+    - name: Configure clock format
+      community.general.dconf:
+        key: "/org/gnome/desktop/interface/clock-format"
+        value: "'24h'"
+        state: present
+
+    - name: Configure terminal font
+      block:
+        - name: Configure custom font
+          community.general.dconf:
+            key: "/org/gnome/Ptyxis/font-name"
+            value: "'Cascadia Code 10'"
+            state: present
+
+        - name: Disable system font
+          community.general.dconf:
+            key: "/org/gnome/Ptyxis/use-system-font"
+            value: "false"
+            state: present
